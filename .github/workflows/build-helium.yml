@@ -1,0 +1,497 @@
+# =============================================================================
+# Helium Browser (arm64) — 银河麒麟 Kylin V10 SP1 官方容器构建流水线
+#
+# 说明:
+#   1. 麒麟官方镜像仓库 https://cr.kylinos.cn 提供基于"银河麒麟高级服务器
+#      操作系统 V10 SP1"的基础镜像, 命名规律参考 postgresql 示例:
+#        cr.kylinos.cn/basekylin/postgresql-aarch64:10.5-v10sp1
+#      因此基础镜像默认取:
+#        cr.kylinos.cn/basekylin/kylin-server-init-aarch64:v10sp1
+#      如果实际名称有出入, 在手动触发时通过 kylin_image 输入覆盖即可。
+#      (若 cr.kylinos.cn 匿名拉取受限, 需先 docker login, 见 build 第一步注释)
+#   2. 镜像只有 aarch64 架构, 因此 runner 使用 GitHub 官方免费的 arm64 运行器
+#      `ubuntu-24.04-arm`(公开仓库可用), 原生运行麒麟容器, 不用 QEMU(模拟编译
+#      Chromium 会慢到不可用)。
+#   3. Chromium 编译远超 GitHub 单 job 6 小时限制, 沿用 helium-linux 官方 CI 的
+#      方案: 分段接力编译 + sccache(GHA cache 后端)续跑。
+#   4. 编译入口直接复用上游仓库的 .github/scripts/build.sh / scripts/package.sh。
+#
+# ⚠ 已知风险: Kylin V10 SP1 的 glibc 较旧(2.28), 而新版 Chromium 编译链对
+#   glibc 有要求, 如在链接/运行阶段报 glibc 版本错误, 请换用 V10 SP2/SP3
+#   镜像(仅改 kylin_image 输入)。
+# =============================================================================
+
+name: Build Helium (Kylin V10 SP1, arm64)
+
+on:
+  workflow_dispatch:
+    inputs:
+      helium_ref:
+        description: "imputnet/helium-linux 的分支或 tag(留空使用最新 tag)"
+        required: false
+        default: ""
+      kylin_image:
+        description: "麒麟 V10 SP1 官方容器镜像"
+        required: false
+        default: "cr.kylinos.cn/basekylin/kylin-server-init-aarch64:v10sp1"
+      do_release:
+        description: "编译成功后发布到 GitHub Releases"
+        type: boolean
+        required: false
+        default: true
+      release_tag:
+        description: "Release tag(留空则自动为 arm64-<版本号>)"
+        required: false
+        default: ""
+
+permissions:
+  contents: write   # 发布 Release 需要
+
+concurrency:
+  group: build-helium-kylin-arm64
+  cancel-in-progress: false
+
+env:
+  ARCH: arm64
+  KYLIN_IMAGE: ${{ inputs.kylin_image || 'cr.kylinos.cn/basekylin/kylin-server-init-aarch64:v10sp1' }}
+  HELIUM_REPO: imputnet/helium-linux
+
+# ---------- 公共: 在麒麟容器内安装编译依赖(dnf, RHEL 系命名) ----------
+# 如果某个包名在麒麟源中不存在导致 dnf 失败, 请按报错调整下面的包列表
+# (该步骤在 build-part-01 中以锚点 &install_deps 定义, 后续 job 直接复用)
+
+jobs:
+  # =========================================================================
+  # 分段编译: build-part-01 -> 06 接力, sccache 使每一段只编译增量部分
+  # =========================================================================
+  build-part-01:
+    name: Build (part 1/6)
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 355
+    outputs:
+      status: ${{ steps.build.outputs.status }}
+    steps:
+      - name: Checkout helium-linux
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.HELIUM_REPO }}
+          ref: ${{ inputs.helium_ref || '' }}
+          submodules: true
+          path: repo
+
+      - name: Resolve latest helium-linux tag (fallback)
+        id: ref
+        run: |
+          if [ -z "${{ inputs.helium_ref }}" ]; then
+            echo "ref=$(git -C repo ls-remote --tags --sort=-v:refname origin 'refs/tags/[0-9]*' | head -1 | sed 's|.*refs/tags/||; s|\^{}$||')" >> "$GITHUB_OUTPUT"
+          else
+            echo "ref=${{ inputs.helium_ref }}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Free disk space (Chromium needs ~50GB+)
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+                      /usr/local/share/boost /opt/hostedtoolcache/CodeQL \
+                      /usr/share/swift /opt/mono || true
+          sudo docker image prune -af || true
+          df -h
+
+      - name: Pull Kylin V10 SP1 image
+        run: |
+          # 若匿名拉取被拒, 在此添加 docker login (用 secrets.KYLIN_REGISTRY_* 配置)
+          docker pull "$KYLIN_IMAGE"
+          docker image inspect "$KYLIN_IMAGE" --format '{{.Os}}/{{.Architecture}}'
+
+      - &install_deps
+        name: Install build dependencies in Kylin container
+        run: |
+          docker run --rm \
+            -v "$GITHUB_WORKSPACE/repo:/repo" \
+            "$KYLIN_IMAGE" bash -c '
+              set -euxo pipefail
+              dnf install -y --setopt=install_weak_deps=False \
+                bison flex pkgconfig make python3 python3-pip git curl wget unzip bzip2 \
+                xz zstd perl file patch findutils which ca-certificates \
+                gtk3-devel nss-devel nspr-devel alsa-lib-devel pulseaudio-libs-devel \
+                cups-devel libdrm-devel mesa-libGL-devel mesa-libEGL-devel \
+                mesa-libgbm-devel libxkbcommon-devel systemd-devel libusb-devel \
+                libjpeg-turbo-devel libpng-devel krb5-devel libgcrypt-devel \
+                pam-devel libcurl-devel elfutils-libelf-devel fontconfig-devel \
+                freetype-devel xdg-utils \
+                libX11-devel libXcomposite-devel libXdamage-devel libXext-devel \
+                libXfixes-devel libXrandr-devel libXrender-devel libXScrnSaver-devel \
+                libXtst-devel libXcursor-devel libXi-devel \
+                zip pv tar gpg
+            '
+
+      - name: Checkout resolved helium-linux ref
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.HELIUM_REPO }}
+          ref: ${{ steps.ref.outputs.ref }}
+          submodules: true
+          path: repo
+
+      - name: Download sccache (aarch64)
+        run: |
+          mkdir -p /tmp/sccache
+          curl --fail -Lo /tmp/sccache.tar.gz \
+            https://github.com/mozilla/sccache/releases/download/v0.10.0/sccache-v0.10.0-aarch64-unknown-linux-musl.tar.gz
+          tar --strip-components=1 -xzf /tmp/sccache.tar.gz -C /tmp/sccache --wildcards '*/sccache'
+          chmod +x /tmp/sccache/sccache
+
+      - name: Build chunk (prepare + compile)
+        id: build
+        run: |
+          # 转发 GHA 缓存所需环境变量给 sccache
+          ENV_ARGS=()
+          while IFS='=' read -r name _; do
+            case "$name" in
+              ACTIONS_*|SCCACHE_*) ENV_ARGS+=(-e "$name") ;;
+            esac
+          done < <(env)
+
+          docker run --rm \
+            -v "$GITHUB_WORKSPACE/repo:/repo" \
+            -v "$GITHUB_OUTPUT:$GITHUB_OUTPUT" \
+            -v /tmp/sccache:/opt/sccache:ro \
+            -e PATH=/opt/sccache:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+            -e CI=1 \
+            -e ARCH=arm64 \
+            -e _runner_environment=github-hosted \
+            -e SCCACHE_GHA_ENABLED=on \
+            "${ENV_ARGS[@]}" \
+            "$KYLIN_IMAGE" bash -c '
+              set -euxo pipefail
+              _prepare_only=true /repo/.github/scripts/build.sh
+              /repo/.github/scripts/build.sh
+            '
+
+  build-part-02:
+    name: Build (part 2/6)
+    needs: build-part-01
+    if: needs.build-part-01.outputs.status == 'running'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 355
+    outputs:
+      status: ${{ steps.build.outputs.status }}
+    steps:
+      - name: Checkout helium-linux
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.HELIUM_REPO }}
+          submodules: true
+          path: repo
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+                      /usr/local/share/boost /opt/hostedtoolcache/CodeQL || true
+          sudo docker image prune -af || true
+      - name: Pull Kylin V10 SP1 image
+        run: docker pull "$KYLIN_IMAGE"
+      - *install_deps
+      - name: Download sccache (aarch64)
+        run: |
+          mkdir -p /tmp/sccache
+          curl --fail -Lo /tmp/sccache.tar.gz \
+            https://github.com/mozilla/sccache/releases/download/v0.10.0/sccache-v0.10.0-aarch64-unknown-linux-musl.tar.gz
+          tar --strip-components=1 -xzf /tmp/sccache.tar.gz -C /tmp/sccache --wildcards '*/sccache'
+      - name: Build chunk
+        id: build
+        run: |
+          ENV_ARGS=()
+          while IFS='=' read -r name _; do
+            case "$name" in
+              ACTIONS_*|SCCACHE_*) ENV_ARGS+=(-e "$name") ;;
+            esac
+          done < <(env)
+          docker run --rm \
+            -v "$GITHUB_WORKSPACE/repo:/repo" \
+            -v "$GITHUB_OUTPUT:$GITHUB_OUTPUT" \
+            -v /tmp/sccache:/opt/sccache:ro \
+            -e PATH=/opt/sccache:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+            -e CI=1 -e ARCH=arm64 \
+            -e _runner_environment=github-hosted \
+            -e SCCACHE_GHA_ENABLED=on \
+            "${ENV_ARGS[@]}" \
+            "$KYLIN_IMAGE" bash -c '
+              set -euxo pipefail
+              _prepare_only=true /repo/.github/scripts/build.sh
+              /repo/.github/scripts/build.sh
+            '
+
+  build-part-03:
+    name: Build (part 3/6)
+    needs: build-part-02
+    if: needs.build-part-02.outputs.status == 'running'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 355
+    outputs:
+      status: ${{ steps.build.outputs.status }}
+    steps:
+      - name: Checkout helium-linux
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.HELIUM_REPO }}
+          submodules: true
+          path: repo
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+                      /usr/local/share/boost /opt/hostedtoolcache/CodeQL || true
+          sudo docker image prune -af || true
+      - name: Pull Kylin V10 SP1 image
+        run: docker pull "$KYLIN_IMAGE"
+      - *install_deps
+      - name: Download sccache (aarch64)
+        run: |
+          mkdir -p /tmp/sccache
+          curl --fail -Lo /tmp/sccache.tar.gz \
+            https://github.com/mozilla/sccache/releases/download/v0.10.0/sccache-v0.10.0-aarch64-unknown-linux-musl.tar.gz
+          tar --strip-components=1 -xzf /tmp/sccache.tar.gz -C /tmp/sccache --wildcards '*/sccache'
+      - name: Build chunk
+        id: build
+        run: |
+          ENV_ARGS=()
+          while IFS='=' read -r name _; do
+            case "$name" in
+              ACTIONS_*|SCCACHE_*) ENV_ARGS+=(-e "$name") ;;
+            esac
+          done < <(env)
+          docker run --rm \
+            -v "$GITHUB_WORKSPACE/repo:/repo" \
+            -v "$GITHUB_OUTPUT:$GITHUB_OUTPUT" \
+            -v /tmp/sccache:/opt/sccache:ro \
+            -e PATH=/opt/sccache:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+            -e CI=1 -e ARCH=arm64 \
+            -e _runner_environment=github-hosted \
+            -e SCCACHE_GHA_ENABLED=on \
+            "${ENV_ARGS[@]}" \
+            "$KYLIN_IMAGE" bash -c '
+              set -euxo pipefail
+              _prepare_only=true /repo/.github/scripts/build.sh
+              /repo/.github/scripts/build.sh
+            '
+
+  build-part-04:
+    name: Build (part 4/6)
+    needs: build-part-03
+    if: needs.build-part-03.outputs.status == 'running'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 355
+    outputs:
+      status: ${{ steps.build.outputs.status }}
+    steps:
+      - name: Checkout helium-linux
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.HELIUM_REPO }}
+          submodules: true
+          path: repo
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+                      /usr/local/share/boost /opt/hostedtoolcache/CodeQL || true
+          sudo docker image prune -af || true
+      - name: Pull Kylin V10 SP1 image
+        run: docker pull "$KYLIN_IMAGE"
+      - *install_deps
+      - name: Download sccache (aarch64)
+        run: |
+          mkdir -p /tmp/sccache
+          curl --fail -Lo /tmp/sccache.tar.gz \
+            https://github.com/mozilla/sccache/releases/download/v0.10.0/sccache-v0.10.0-aarch64-unknown-linux-musl.tar.gz
+          tar --strip-components=1 -xzf /tmp/sccache.tar.gz -C /tmp/sccache --wildcards '*/sccache'
+      - name: Build chunk
+        id: build
+        run: |
+          ENV_ARGS=()
+          while IFS='=' read -r name _; do
+            case "$name" in
+              ACTIONS_*|SCCACHE_*) ENV_ARGS+=(-e "$name") ;;
+            esac
+          done < <(env)
+          docker run --rm \
+            -v "$GITHUB_WORKSPACE/repo:/repo" \
+            -v "$GITHUB_OUTPUT:$GITHUB_OUTPUT" \
+            -v /tmp/sccache:/opt/sccache:ro \
+            -e PATH=/opt/sccache:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+            -e CI=1 -e ARCH=arm64 \
+            -e _runner_environment=github-hosted \
+            -e SCCACHE_GHA_ENABLED=on \
+            "${ENV_ARGS[@]}" \
+            "$KYLIN_IMAGE" bash -c '
+              set -euxo pipefail
+              _prepare_only=true /repo/.github/scripts/build.sh
+              /repo/.github/scripts/build.sh
+            '
+
+  build-part-05:
+    name: Build (part 5/6)
+    needs: build-part-04
+    if: needs.build-part-04.outputs.status == 'running'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 355
+    outputs:
+      status: ${{ steps.build.outputs.status }}
+    steps:
+      - name: Checkout helium-linux
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.HELIUM_REPO }}
+          submodules: true
+          path: repo
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+                      /usr/local/share/boost /opt/hostedtoolcache/CodeQL || true
+          sudo docker image prune -af || true
+      - name: Pull Kylin V10 SP1 image
+        run: docker pull "$KYLIN_IMAGE"
+      - *install_deps
+      - name: Download sccache (aarch64)
+        run: |
+          mkdir -p /tmp/sccache
+          curl --fail -Lo /tmp/sccache.tar.gz \
+            https://github.com/mozilla/sccache/releases/download/v0.10.0/sccache-v0.10.0-aarch64-unknown-linux-musl.tar.gz
+          tar --strip-components=1 -xzf /tmp/sccache.tar.gz -C /tmp/sccache --wildcards '*/sccache'
+      - name: Build chunk
+        id: build
+        run: |
+          ENV_ARGS=()
+          while IFS='=' read -r name _; do
+            case "$name" in
+              ACTIONS_*|SCCACHE_*) ENV_ARGS+=(-e "$name") ;;
+            esac
+          done < <(env)
+          docker run --rm \
+            -v "$GITHUB_WORKSPACE/repo:/repo" \
+            -v "$GITHUB_OUTPUT:$GITHUB_OUTPUT" \
+            -v /tmp/sccache:/opt/sccache:ro \
+            -e PATH=/opt/sccache:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+            -e CI=1 -e ARCH=arm64 \
+            -e _runner_environment=github-hosted \
+            -e SCCACHE_GHA_ENABLED=on \
+            "${ENV_ARGS[@]}" \
+            "$KYLIN_IMAGE" bash -c '
+              set -euxo pipefail
+              _prepare_only=true /repo/.github/scripts/build.sh
+              /repo/.github/scripts/build.sh
+            '
+
+  # =========================================================================
+  # 最后一段: 编译收尾 + 在同一台 runner 上打包(构建树不能跨 job 传递)
+  # =========================================================================
+  build-part-06:
+    name: Build final + Package
+    needs: build-part-05
+    # 前序分段可能中途"编译完成"而跳过链路, 这里要在成功或跳过时照样收尾打包
+    if: ${{ !cancelled() && !failure() && contains(fromJSON('["success", "skipped"]'), needs.build-part-05.result) }}
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 355
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - name: Checkout helium-linux
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.HELIUM_REPO }}
+          submodules: true
+          path: repo
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+                      /usr/local/share/boost /opt/hostedtoolcache/CodeQL || true
+          sudo docker image prune -af || true
+      - name: Pull Kylin V10 SP1 image
+        run: docker pull "$KYLIN_IMAGE"
+      - *install_deps
+      - name: Download sccache (aarch64)
+        run: |
+          mkdir -p /tmp/sccache
+          curl --fail -Lo /tmp/sccache.tar.gz \
+            https://github.com/mozilla/sccache/releases/download/v0.10.0/sccache-v0.10.0-aarch64-unknown-linux-musl.tar.gz
+          tar --strip-components=1 -xzf /tmp/sccache.tar.gz -C /tmp/sccache --wildcards '*/sccache'
+      - name: Final build chunk
+        id: build
+        run: |
+          ENV_ARGS=()
+          while IFS='=' read -r name _; do
+            case "$name" in
+              ACTIONS_*|SCCACHE_*) ENV_ARGS+=(-e "$name") ;;
+            esac
+          done < <(env)
+          docker run --rm \
+            -v "$GITHUB_WORKSPACE/repo:/repo" \
+            -v "$GITHUB_OUTPUT:$GITHUB_OUTPUT" \
+            -v /tmp/sccache:/opt/sccache:ro \
+            -e PATH=/opt/sccache:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+            -e CI=1 -e ARCH=arm64 \
+            -e _runner_environment=github-hosted \
+            -e SCCACHE_GHA_ENABLED=on \
+            -e _gha_final=true \
+            "${ENV_ARGS[@]}" \
+            "$KYLIN_IMAGE" bash -c '
+              set -euxo pipefail
+              _prepare_only=true /repo/.github/scripts/build.sh
+              /repo/.github/scripts/build.sh
+            '
+      - name: Download appimagetool (aarch64)
+        run: |
+          mkdir -p /tmp/appimagetool
+          curl --fail -Lo /tmp/appimagetool/appimagetool \
+            https://github.com/AppImage/AppImageKit/releases/download/continuous/appimagetool-aarch64.AppImage
+          chmod +x /tmp/appimagetool/appimagetool
+          # 容器内无 FUSE, 用 wrapper 以解压模式运行
+          printf '#!/bin/sh\nexec /opt/appimagetool/appimagetool --appimage-extract-and-run "$@"\n' \
+            > /tmp/appimagetool/wrapper && chmod +x /tmp/appimagetool/wrapper
+      - name: Package (tar.xz + AppImage)
+        id: version
+        run: |
+          docker run --rm \
+            -v "$GITHUB_WORKSPACE/repo:/repo" \
+            -v "$GITHUB_OUTPUT:$GITHUB_OUTPUT" \
+            -v /tmp/appimagetool:/opt/appimagetool:ro \
+            -e PATH=/opt/appimagetool:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+            "$KYLIN_IMAGE" bash -c '
+              set -euxo pipefail
+              VERSION=$(python3 /repo/build/src/helium-chromium/utils/helium_version.py)
+              echo "helium version: $VERSION"
+              echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+              MAKE_DEB=0 bash /repo/scripts/package.sh
+            '
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: helium-arm64-${{ steps.version.outputs.version }}
+          path: repo/build/release/*
+          if-no-files-found: error
+          retention-days: 7
+
+  # =========================================================================
+  # 发布 Release
+  # =========================================================================
+  release:
+    name: Publish GitHub Release
+    needs: build-part-06
+    if: ${{ inputs.do_release }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Download artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: helium-arm64-${{ needs.build-part-06.outputs.version }}
+          path: dist
+      - name: Create release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.release_tag || format('arm64-{0}', needs.build-part-06.outputs.version) }}
+          name: Helium ${{ needs.build-part-06.outputs.version }} (arm64, Kylin V10 SP1 build)
+          files: |
+            dist/*.tar.xz
+            dist/*.AppImage
+            dist/*.zsync
+            dist/*.zip
+          generate_release_notes: true
+          make_latest: false

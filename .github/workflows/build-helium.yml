@@ -33,7 +33,7 @@ on:
       kylin_image:
         description: "麒麟 V10 SP1 官方容器镜像"
         required: false
-        default: "cr.kylinos.cn/basekylin/kylin-server-init-aarch64:v10sp1"
+        default: "cr.kylinos.cn/kylin/kylin-server-init:v10sp1"
       do_release:
         description: "编译成功后发布到 GitHub Releases"
         type: boolean
@@ -53,7 +53,7 @@ concurrency:
 
 env:
   ARCH: arm64
-  KYLIN_IMAGE: ${{ inputs.kylin_image || 'cr.kylinos.cn/basekylin/kylin-server-init-aarch64:v10sp1' }}
+  KYLIN_IMAGE: ${{ inputs.kylin_image || 'cr.kylinos.cn/kylin/kylin-server-init:v10sp1' }}
   HELIUM_REPO: imputnet/helium-linux
 
 # ---------- 公共: 在麒麟容器内安装编译依赖(dnf, RHEL 系命名) ----------
